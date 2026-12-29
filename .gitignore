@@ -1,37 +1,46 @@
-@"
-# Python environments
-.venv/
-venv/
-env/
-Scripts/
-Lib/
-Include/
-pyvenv.cfg
+# Python environments in the repository root
+/.venv/
+/venv/
+/env/
+/Scripts/
+/Lib/
+/Include/
+/pyvenv.cfg
 
 # Python cache
 __pycache__/
 *.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
 
 # Runtime data and logs
-conversations.txt
-selected_conversations.txt
-delete_log.txt
-scan_log.txt
-logs/
+/conversations.txt
+/selected_conversations.txt
+/delete_log.txt
+/scan_log.txt
+/logs/
+*.tmp
 
-# Screenshots and personal data
-*.png
-*.jpg
-*.jpeg
+# Local screenshots
+/screenshots/
+/screenshot*.png
+/screenshot*.jpg
+/screenshot*.jpeg
+/zalo_screen.png
 
 # Secrets
 .env
 .env.*
 !.env.example
 
-# IDE and build
-.vscode/
-.idea/
-build/
-dist/
-"@ | Set-Content -Encoding UTF8 .gitignore
+# IDE and build/release artifacts
+/.vscode/
+/.idea/
+/build/
+/dist/
+/releases/
+*.exe
+*.sha256.txt
+/build_release.ps1
+/ZaloStrangerCleaner.spec
