@@ -1,6 +1,7 @@
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, font as tkfont, messagebox
+from contextlib import redirect_stdout, redirect_stderr
 from datetime import datetime
 from pathlib import Path
 import os
@@ -10,12 +11,26 @@ import subprocess
 import sys
 import threading
 import unicodedata
+import ctypes
 
 
-BASE_DIR = Path(__file__).parent
+APP_VERSION = "1.1.0"
+ROW_HEIGHT = 32
+CHECKBOX_SIZE = 16
+CHECKBOX_LEFT = 12
+LABEL_LEFT = 38
+SCROLL_PIXELS_PER_NOTCH = 72
+SMOOTH_STEP_MS = 16
+SMOOTH_EASING = 0.35
+
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "conversations.txt"
 LOG_FILE = BASE_DIR / "delete_log.txt"
 SCAN_LOG_FILE = BASE_DIR / "scan_log.txt"
+APP_MUTEX = None
 
 
 def normalize_text(text):
@@ -48,7 +63,7 @@ class ZaloCleaner:
         first_run = not DATA_FILE.is_file()
         self.root = root
 
-        self.root.title("Zalo Stranger Cleaner")
+        self.root.title(f"Zalo Stranger Cleaner v{APP_VERSION}")
         self.root.geometry("600x750")
         self.root.minsize(450, 500)
 
@@ -58,20 +73,28 @@ class ZaloCleaner:
         )
 
         self.items = []
+        self.normalized_items = []
+        self.items_by_key = {}
         self.filtered_items = []
-        self.vars = {}
+        self.filtered_display_items = []
+        self.selected_keys = set()
         self.search_job = None
+        self.smooth_scroll_job = None
+        self.scroll_offset = 0.0
+        self.target_scroll_offset = 0.0
+        self.hover_index = None
         self.is_deleting = False
         self.is_scanning = False
         self.scan_process = None
+        self.scan_thread = None
+        self.scan_result = None
         self.scan_log_handle = None
-        self.normalized_items = []
-        self.item_rows = {}
         self.delete_queue = None
         self.delete_thread = None
         self.delete_results = []
         self.delete_error = None
         self.delete_total = 0
+        self.row_font = tkfont.Font(family="Segoe UI", size=10)
 
         self.build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close_window)
@@ -191,7 +214,7 @@ class ZaloCleaner:
             padx=3
         )
 
-        # Danh sách hội thoại.
+        # Danh sách hội thoại (virtualized Canvas: cuộn mượt 60fps, không nháy/lag).
         container = ttk.Frame(
             self.root,
             padding=(12, 0)
@@ -203,38 +226,22 @@ class ZaloCleaner:
 
         self.canvas = tk.Canvas(
             container,
-            highlightthickness=0
+            background="#FFFFFF",
+            highlightthickness=1,
+            highlightbackground="#D1D5DB",
+            cursor="arrow"
         )
 
         self.scrollbar = ttk.Scrollbar(
             container,
             orient="vertical",
-            command=self.canvas.yview
+            command=self.scroll_canvas
         )
 
-        self.list_frame = ttk.Frame(
-            self.canvas
-        )
-
-        self.canvas_window = self.canvas.create_window(
-            (0, 0),
-            window=self.list_frame,
-            anchor="nw"
-        )
-
-        self.canvas.configure(
-            yscrollcommand=self.scrollbar.set
-        )
-
-        self.list_frame.bind(
-            "<Configure>",
-            self.update_scroll_region
-        )
-
-        self.canvas.bind(
-            "<Configure>",
-            self.resize_list
-        )
+        self.canvas.bind("<Configure>", self.on_canvas_configure)
+        self.canvas.bind("<Button-1>", self.on_canvas_click)
+        self.canvas.bind("<Motion>", self.on_canvas_motion)
+        self.canvas.bind("<Leave>", self.on_canvas_leave)
 
         self.canvas.pack(
             side="left",
@@ -277,49 +284,241 @@ class ZaloCleaner:
         )
 
     # --------------------------------------------------
-    # CUỘN DANH SÁCH
+    # CUỘN & HIỂN THỊ DANH SÁCH (VIRTUALIZED CANVAS)
     # --------------------------------------------------
 
-    def update_scroll_region(self, event=None):
-        self.canvas.configure(
-            scrollregion=self.canvas.bbox("all")
-        )
+    def get_total_height(self):
+        return len(self.filtered_display_items) * ROW_HEIGHT
 
-    def resize_list(self, event):
-        self.canvas.itemconfigure(
-            self.canvas_window,
-            width=event.width
-        )
+    def get_max_scroll(self):
+        view_height = max(1, self.canvas.winfo_height())
+        return max(0.0, float(self.get_total_height() - view_height))
+
+    def clamp_scroll(self, value):
+        return max(0.0, min(self.get_max_scroll(), float(value)))
+
+    def cancel_smooth_scroll(self):
+        if self.smooth_scroll_job is not None:
+            try:
+                self.root.after_cancel(self.smooth_scroll_job)
+            except tk.TclError:
+                pass
+            self.smooth_scroll_job = None
+
+    def set_scroll_offset(self, offset):
+        self.scroll_offset = self.clamp_scroll(offset)
+        self.update_scrollbar()
+        self.render_visible_rows()
+
+    def update_scrollbar(self):
+        total = self.get_total_height()
+        view_height = max(1, self.canvas.winfo_height())
+        if total <= view_height:
+            self.scrollbar.set(0.0, 1.0)
+            return
+        first = self.scroll_offset / total
+        last = min(1.0, (self.scroll_offset + view_height) / total)
+        self.scrollbar.set(first, last)
+
+    def on_canvas_configure(self, _event=None):
+        self.target_scroll_offset = self.clamp_scroll(self.target_scroll_offset)
+        self.set_scroll_offset(self.scroll_offset)
+
+    def scroll_canvas(self, command, *args):
+        self.cancel_smooth_scroll()
+        total = self.get_total_height()
+        view_height = max(1, self.canvas.winfo_height())
+
+        if command == "moveto" and args:
+            fraction = float(args[0])
+            new_offset = fraction * total
+        elif command == "scroll" and len(args) >= 2:
+            amount = float(args[0])
+            what = args[1]
+            if what == "pages":
+                new_offset = self.scroll_offset + amount * max(ROW_HEIGHT, view_height - ROW_HEIGHT)
+            else:
+                new_offset = self.scroll_offset + amount * ROW_HEIGHT
+        else:
+            return
+
+        self.target_scroll_offset = self.clamp_scroll(new_offset)
+        self.set_scroll_offset(self.target_scroll_offset)
 
     def on_mousewheel(self, event):
-
         x = self.root.winfo_pointerx()
         y = self.root.winfo_pointery()
 
         left = self.canvas.winfo_rootx()
         right = left + self.canvas.winfo_width()
-
         top = self.canvas.winfo_rooty()
         bottom = top + self.canvas.winfo_height()
 
-        if not (
-            left <= x <= right
-            and top <= y <= bottom
-        ):
+        if not (left <= x <= right and top <= y <= bottom):
             return
 
-        if self.canvas.yview() == (0.0, 1.0):
+        max_scroll = self.get_max_scroll()
+        if max_scroll <= 0 or not event.delta:
             return
 
-        if event.delta:
-            units = -int(event.delta / 120)
+        delta_pixels = -(event.delta / 120.0) * SCROLL_PIXELS_PER_NOTCH
+        self.target_scroll_offset = self.clamp_scroll(
+            self.target_scroll_offset + delta_pixels
+        )
 
-            if units == 0:
-                units = -1 if event.delta > 0 else 1
+        if self.smooth_scroll_job is None:
+            self.animate_scroll()
 
-            self.canvas.yview_scroll(
-                units,
-                "units"
+    def animate_scroll(self):
+        self.smooth_scroll_job = None
+        diff = self.target_scroll_offset - self.scroll_offset
+
+        if abs(diff) < 0.8:
+            self.set_scroll_offset(self.target_scroll_offset)
+            return
+
+        self.set_scroll_offset(self.scroll_offset + diff * SMOOTH_EASING)
+        self.smooth_scroll_job = self.root.after(
+            SMOOTH_STEP_MS,
+            self.animate_scroll
+        )
+
+    def row_index_at_y(self, y):
+        if not self.filtered_display_items:
+            return None
+        index = int((y + self.scroll_offset) // ROW_HEIGHT)
+        if 0 <= index < len(self.filtered_display_items):
+            return index
+        return None
+
+    def on_canvas_click(self, event):
+        if self.is_deleting or self.is_scanning:
+            return
+        index = self.row_index_at_y(event.y)
+        if index is None:
+            return
+        _, key = self.filtered_display_items[index]
+        if key in self.selected_keys:
+            self.selected_keys.remove(key)
+        else:
+            self.selected_keys.add(key)
+        self.render_visible_rows()
+        self.update_count()
+
+    def on_canvas_motion(self, event):
+        new_hover = self.row_index_at_y(event.y)
+        if new_hover != self.hover_index:
+            self.hover_index = new_hover
+            self.canvas.configure(
+                cursor="hand2" if new_hover is not None else "arrow"
+            )
+            self.render_visible_rows()
+
+    def on_canvas_leave(self, _event=None):
+        if self.hover_index is not None:
+            self.hover_index = None
+            self.canvas.configure(cursor="arrow")
+            self.render_visible_rows()
+
+    def truncate_label(self, text, max_width):
+        if max_width <= 20:
+            return ""
+        if self.row_font.measure(text) <= max_width:
+            return text
+        ellipsis = "…"
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.row_font.measure(text[:mid] + ellipsis) <= max_width:
+                low = mid
+            else:
+                high = mid - 1
+        return text[:low] + ellipsis
+
+    def render_visible_rows(self):
+        self.canvas.delete("all")
+        width = max(1, self.canvas.winfo_width())
+        height = max(1, self.canvas.winfo_height())
+
+        if not self.filtered_display_items:
+            message = (
+                "Chưa có hội thoại nào."
+                if not self.items
+                else "Không có hội thoại phù hợp."
+            )
+            self.canvas.create_text(
+                width / 2,
+                height / 2,
+                text=message,
+                fill="#6B7280",
+                font=self.row_font
+            )
+            return
+
+        start_index = max(0, int(self.scroll_offset // ROW_HEIGHT))
+        end_index = min(
+            len(self.filtered_display_items),
+            int((self.scroll_offset + height) // ROW_HEIGHT) + 2
+        )
+        max_label_width = max(40, width - LABEL_LEFT - 12)
+
+        for index in range(start_index, end_index):
+            name, key = self.filtered_display_items[index]
+            y_top = index * ROW_HEIGHT - self.scroll_offset
+            y_mid = y_top + ROW_HEIGHT / 2
+            checked = key in self.selected_keys
+            hovered = index == self.hover_index
+
+            if hovered:
+                bg = "#E5EFFF" if checked else "#F3F4F6"
+            elif checked:
+                bg = "#EFF6FF"
+            else:
+                bg = ""
+
+            if bg:
+                self.canvas.create_rectangle(
+                    0, y_top, width, y_top + ROW_HEIGHT,
+                    fill=bg, outline=""
+                )
+
+            # Đường phân cách mảnh giữa các dòng.
+            self.canvas.create_line(
+                LABEL_LEFT, y_top + ROW_HEIGHT - 1,
+                width - 8, y_top + ROW_HEIGHT - 1,
+                fill="#F0F1F3"
+            )
+
+            bx1 = CHECKBOX_LEFT
+            by1 = y_mid - CHECKBOX_SIZE / 2
+            bx2 = bx1 + CHECKBOX_SIZE
+            by2 = by1 + CHECKBOX_SIZE
+
+            if checked:
+                self.canvas.create_rectangle(
+                    bx1, by1, bx2, by2,
+                    fill="#0068FF", outline="#0068FF", width=1
+                )
+                self.canvas.create_line(
+                    bx1 + 3.5, y_mid + 0.5,
+                    bx1 + 6.5, by2 - 3.5,
+                    bx2 - 3, by1 + 4,
+                    fill="#FFFFFF", width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND
+                )
+            else:
+                self.canvas.create_rectangle(
+                    bx1, by1, bx2, by2,
+                    fill="#FFFFFF", outline="#8A94A6", width=1
+                )
+
+            label = self.truncate_label(name, max_label_width)
+            self.canvas.create_text(
+                LABEL_LEFT,
+                y_mid,
+                anchor="w",
+                text=label,
+                fill="#111827",
+                font=self.row_font
             )
 
     # --------------------------------------------------
@@ -342,14 +541,11 @@ class ZaloCleaner:
             )
             return
 
-        selected_names = {
-            key
-            for key, var in self.vars.items()
-            if var.get()
-        }
+        selected_names = set(self.selected_keys)
 
         names = []
         normalized_items = []
+        items_by_key = {}
         seen = set()
         discarded_invalid_names = False
 
@@ -367,6 +563,7 @@ class ZaloCleaner:
             if key not in seen:
                 names.append(name)
                 normalized_items.append(key)
+                items_by_key[key] = name
                 seen.add(key)
 
         if discarded_invalid_names:
@@ -385,47 +582,48 @@ class ZaloCleaner:
 
         self.items = names
         self.normalized_items = normalized_items
+        self.items_by_key = items_by_key
+        self.selected_keys = selected_names & seen
 
-        self.vars = {
-            key: tk.BooleanVar(value=key in selected_names)
-            for key in self.normalized_items
-        }
-
-        self.build_item_rows()
         self.filter_items()
-
-    def build_item_rows(self):
-        for row in self.item_rows.values():
-            row.destroy()
-
-        self.item_rows = {}
-
-        for name, key in zip(self.items, self.normalized_items):
-            row = ttk.Frame(self.list_frame)
-            ttk.Checkbutton(
-                row,
-                text=name,
-                variable=self.vars[key],
-                command=self.update_count
-            ).pack(
-                anchor="w",
-                padx=8
-            )
-            self.item_rows[key] = row
 
     def start_scan(self):
         if self.is_scanning or self.is_deleting:
             return
 
-        scanner = BASE_DIR / "conversation_scanner.py"
-        venv_python = BASE_DIR / "Scripts" / "python.exe"
-        python = venv_python if venv_python.exists() else Path(sys.executable)
+        confirmed = messagebox.askokcancel(
+            "Xác nhận bộ lọc trước khi quét",
+            "Trước khi quét, hãy mở tab Tin nhắn trong Zalo, chọn "
+            "Phân loại > Tin nhắn từ người lạ và kiểm tra bộ lọc "
+            "đang hiện nhãn “Người lạ”.\n\n"
+            "Quét ở bộ lọc khác có thể lấy cả hội thoại bình thường. "
+            "Chỉ bấm OK sau khi đã chọn đúng; nếu chưa, bấm Hủy.",
+            parent=self.root,
+            default="cancel",
+            icon="warning"
+        )
+        if not confirmed:
+            return
 
         self.is_scanning = True
         self.set_controls_state("disabled")
         self.scan_status_label.config(
-            text="Đang quét... Hãy mở Zalo ở tab Người lạ và không thao tác."
+            text="Đang quét... Hãy giữ Zalo ở bộ lọc Người lạ và không thao tác."
         )
+
+        if getattr(sys, "frozen", False):
+            self.scan_result = None
+            self.scan_thread = threading.Thread(
+                target=self.run_frozen_scan,
+                daemon=True
+            )
+            self.scan_thread.start()
+            self.root.after(200, self.check_frozen_scan)
+            return
+
+        scanner = BASE_DIR / "conversation_scanner.py"
+        venv_python = BASE_DIR / "Scripts" / "python.exe"
+        python = venv_python if venv_python.exists() else Path(sys.executable)
 
         try:
             self.scan_log_handle = SCAN_LOG_FILE.open(
@@ -450,6 +648,52 @@ class ZaloCleaner:
             return
 
         self.root.after(200, self.check_scan)
+
+    def run_frozen_scan(self):
+        log_file = None
+        try:
+            pythoncom = None
+            try:
+                import pythoncom as com
+                pythoncom = com
+                pythoncom.CoInitialize()
+            except ImportError:
+                pythoncom = None
+
+            log_file = SCAN_LOG_FILE.open("w", encoding="utf-8")
+            log_file.write("Bắt đầu quét danh sách Người lạ.\n")
+            log_file.flush()
+
+            from conversation_scanner import scan
+            with redirect_stdout(log_file), redirect_stderr(log_file):
+                scan()
+            self.scan_result = None
+        except BaseException as error:
+            if log_file is not None:
+                try:
+                    log_file.write(f"\nLỗi khi quét: {error}\n")
+                    log_file.flush()
+                except OSError:
+                    pass
+            self.scan_result = error
+        finally:
+            if log_file is not None:
+                try:
+                    log_file.close()
+                except OSError:
+                    pass
+            if pythoncom is not None:
+                pythoncom.CoUninitialize()
+
+    def check_frozen_scan(self):
+        if self.scan_thread is not None and self.scan_thread.is_alive():
+            self.root.after(200, self.check_frozen_scan)
+            return
+
+        self.scan_thread = None
+        error = self.scan_result
+        self.scan_result = None
+        self.finish_scan(error)
 
     def check_scan(self):
         if self.scan_process is None:
@@ -522,25 +766,24 @@ class ZaloCleaner:
             self.search_var.get()
         )
 
-        self.filtered_items = [
-            key
-            for key in self.normalized_items
+        self.filtered_display_items = [
+            (name, key)
+            for name, key in zip(self.items, self.normalized_items)
             if keyword in key
         ]
-
-        for row in self.item_rows.values():
-            row.pack_forget()
-
-        for key in self.filtered_items:
-            self.item_rows[key].pack(fill="x", pady=2)
+        self.filtered_items = [key for _, key in self.filtered_display_items]
+        self.hover_index = None
 
         if reset_scroll:
-            self.canvas.yview_moveto(0)
+            self.cancel_smooth_scroll()
+            self.scroll_offset = 0.0
+            self.target_scroll_offset = 0.0
+        else:
+            self.target_scroll_offset = self.clamp_scroll(self.target_scroll_offset)
+            self.scroll_offset = self.clamp_scroll(self.scroll_offset)
 
-        self.root.after_idle(
-            self.update_scroll_region
-        )
-
+        self.update_scrollbar()
+        self.render_visible_rows()
         self.update_count()
 
     # --------------------------------------------------
@@ -548,47 +791,35 @@ class ZaloCleaner:
     # --------------------------------------------------
 
     def select_all(self):
-
-        for key in self.filtered_items:
-            self.vars[key].set(True)
-
+        self.selected_keys.update(self.filtered_items)
+        self.render_visible_rows()
         self.update_count()
 
     def deselect_all(self):
-
-        for key in self.filtered_items:
-            self.vars[key].set(False)
-
+        self.selected_keys.difference_update(self.filtered_items)
+        self.render_visible_rows()
         self.update_count()
 
     def update_count(self):
-
-        selected = sum(
-            var.get()
-            for var in self.vars.values()
-        )
-
+        selected = len(self.selected_keys)
         self.count_label.config(
             text=f"Đã chọn: {selected} / {len(self.items)}"
         )
 
     def get_selected(self):
-
         return [
             name
             for name, key in zip(self.items, self.normalized_items)
-            if self.vars[key].get()
+            if key in self.selected_keys
         ]
 
     def remove_conversation(self, name):
         target = normalize_text(name)
-        if target not in self.item_rows:
+        if target not in self.items_by_key:
             return
 
-        # Gỡ trực tiếp widget của dòng đã xóa thay vì dựng lại toàn bộ danh sách.
-        row = self.item_rows.pop(target)
-        row.destroy()
-        self.vars.pop(target, None)
+        self.items_by_key.pop(target, None)
+        self.selected_keys.discard(target)
 
         kept_items = []
         kept_keys = []
@@ -600,11 +831,13 @@ class ZaloCleaner:
 
         self.items = kept_items
         self.normalized_items = kept_keys
-        self.filtered_items = [
-            key
-            for key in self.filtered_items
+        self.filtered_display_items = [
+            (item, key)
+            for item, key in self.filtered_display_items
             if key != target
         ]
+        self.filtered_items = [key for _, key in self.filtered_display_items]
+        self.hover_index = None
 
         try:
             write_text_atomic(
@@ -619,7 +852,8 @@ class ZaloCleaner:
                 parent=self.root
             )
 
-        self.root.after_idle(self.update_scroll_region)
+        self.target_scroll_offset = self.clamp_scroll(self.target_scroll_offset)
+        self.set_scroll_offset(self.scroll_offset)
         self.update_count()
 
     # --------------------------------------------------
@@ -675,6 +909,7 @@ class ZaloCleaner:
             except Exception:
                 pass
             self.search_job = None
+        self.cancel_smooth_scroll()
 
         if self.scan_process is not None and self.scan_process.poll() is None:
             try:
@@ -897,9 +1132,16 @@ class ZaloCleaner:
 
 
 if __name__ == "__main__":
+    APP_MUTEX = ctypes.windll.kernel32.CreateMutexW(
+        None,
+        True,
+        "Local\\ZaloStrangerCleanerSingleton"
+    )
+    already_running = ctypes.windll.kernel32.GetLastError() == 183
+
+    if already_running:
+        raise SystemExit(0)
 
     root = tk.Tk()
-
     app = ZaloCleaner(root)
-
     root.mainloop()

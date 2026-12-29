@@ -4,6 +4,7 @@ import re
 import time
 import unicodedata
 from pathlib import Path
+import sys
 
 from pywinauto import Desktop
 from pywinauto.controls.uiawrapper import UIAWrapper
@@ -11,7 +12,10 @@ from pywinauto.mouse import scroll
 from pywinauto.uia_defines import IUIA
 from pywinauto.uia_element_info import UIAElementInfo
 
-BASE_DIR = Path(__file__).parent
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 
 SCROLL_AMOUNT = -5
 WAIT_AFTER_SCROLL = 1.0
